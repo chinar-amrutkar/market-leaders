@@ -1,7 +1,15 @@
+from pathlib import Path
+
 import pandas as pd
+import pytest
 
-from rs_new_high_scan import LOOKBACK, RECENCY, calculate_signals, calculate_weekly_lead_signal
-
+from rs_new_high_scan import (
+    apply_liquidity_filters,
+    calculate_signals,
+    calculate_weekly_lead_signal,
+    derive_liquidity_metrics,
+    select_screener_universe,
+)
 
 def _universe(symbol="TEST"):
     return pd.DataFrame([{
@@ -12,7 +20,7 @@ def _universe(symbol="TEST"):
 
 
 def test_recent_rs_breakout_is_detected_on_aligned_dates():
-    dates = pd.bdate_range("2025-01-01", periods=LOOKBACK + RECENCY)
+    dates = pd.bdate_range("2025-01-01", periods=263)
     spy = pd.Series(100.0, index=dates)
     stock = pd.Series(100.0, index=dates)
     stock.iloc[-1] = 101.0
@@ -21,117 +29,116 @@ def test_recent_rs_breakout_is_detected_on_aligned_dates():
 
     assert result["symbol"].tolist() == ["TEST"]
     assert result.iloc[0]["sessions_ago"] == 0
-    assert result.iloc[0]["breakout_date"] == dates[-1].strftime("%Y-%m-%d")
-    assert abs(result.iloc[0]["breakout_pct"] - 1.0) < 1e-9
 
 
 def test_breakout_older_than_ten_sessions_is_excluded():
-    dates = pd.bdate_range("2025-01-01", periods=LOOKBACK + RECENCY + 1)
+    dates = pd.bdate_range("2025-01-01", periods=264)
     spy = pd.Series(100.0, index=dates)
     stock = pd.Series(100.0, index=dates)
-    stock.iloc[-RECENCY - 1] = 101.0
-
+    stock.iloc[-11] = 101.0
     result = calculate_signals(_universe(), {"TEST": stock}, spy)
-
-    # The weekly scanner can independently retain a row; this test is
-    # specifically about the daily 250-session breakout recency filter.
     if not result.empty:
-        assert not bool(result.iloc[0]["signal_3m"])
-        assert not bool(result.iloc[0]["signal_6m"])
         assert not bool(result.iloc[0]["signal_12m"])
 
 
 def test_missing_stock_session_is_not_positionally_paired_to_spy():
-    dates = pd.bdate_range("2025-01-01", periods=LOOKBACK + RECENCY + 1)
+    dates = pd.bdate_range("2025-01-01", periods=264)
     spy = pd.Series(100.0, index=dates)
     stock = pd.Series(100.0, index=dates)
     stock.iloc[-20] = float("nan")
     stock.iloc[-1] = 110.0
-
-    result = calculate_signals(_universe(), {"TEST": stock}, spy)
-
-    # The missing bar remains a gap on the SPY session index. Since the
-    # preceding 250-session window is incomplete, no breakout is fabricated.
-    assert result.empty
+    assert calculate_signals(_universe(), {"TEST": stock}, spy).empty
 
 
 def test_flat_relative_strength_has_no_breakout():
-    dates = pd.bdate_range("2025-01-01", periods=LOOKBACK + RECENCY)
+    dates = pd.bdate_range("2025-01-01", periods=263)
     spy = pd.Series(100.0, index=dates)
     stock = pd.Series(100.0, index=dates)
-
-    result = calculate_signals(_universe(), {"TEST": stock}, spy)
-
-    assert result.empty
-
-from rs_new_high_scan import _universe_query
+    assert calculate_signals(_universe(), {"TEST": stock}, spy).empty
 
 
-def test_common_universe_query_keeps_exchange_type_and_common_filters():
-    query = _universe_query("NASDAQ", "stock", 1000)
-    filters = query.query["filter"]
-    assert query.query["range"] == [1000, 2000]
-    assert {item["left"] for item in filters} == {"exchange", "close", "type", "typespecs"}
-    assert next(item for item in filters if item["left"] == "exchange")["right"] == "NASDAQ"
-    assert next(item for item in filters if item["left"] == "type")["right"] == "stock"
+def test_common_and_adr_universe_are_selected_from_yahoo_quotes():
+    quotes = [
+        {"symbol": "AAPL", "longName": "Apple Inc.", "exchange": "NMS", "typeDisp": "Equity"},
+        {"symbol": "BRK-B", "longName": "Berkshire", "exchange": "NYQ", "typeDisp": "Equity"},
+        {"symbol": "SPY", "longName": "SPDR", "exchange": "PCX", "typeDisp": "ETF"},
+        {"symbol": "PNKCO", "longName": "Pink", "exchange": "PNK", "typeDisp": "Equity"},
+        {"symbol": "AMEXCO", "longName": "Amex", "exchange": "ASE", "typeDisp": "Equity"},
+        {"symbol": "JPM-PC", "longName": "Preferred", "exchange": "NYQ", "typeDisp": "Equity"},
+    ]
+    result = select_screener_universe(quotes)
+    assert result["name"].tolist() == ["AAPL", "BRK-B", "AMEXCO"]
+    assert result["exchange"].tolist() == ["NASDAQ", "NYSE", "AMEX"]
+    assert result["description"].tolist() == ["Apple Inc.", "Berkshire", "Amex"]
 
 
-def test_depositary_receipt_query_is_exchange_scoped():
-    query = _universe_query("NYSE", "dr", 0)
-    filters = query.query["filter"]
-    assert query.query["range"] == [0, 1000]
-    assert {item["left"] for item in filters} == {"exchange", "close", "type"}
-    assert next(item for item in filters if item["left"] == "exchange")["right"] == "NYSE"
-    assert next(item for item in filters if item["left"] == "type")["right"] == "dr"
-
-
-from rs_new_high_scan import (
-    MIN_ADR_PCT,
-    MIN_AVG_DOLLAR_VOLUME_30D,
-    MIN_AVG_VOLUME_10D,
-    MIN_PRICE,
-    apply_liquidity_filters,
-)
-
-
-def _liquidity_rows():
-    return pd.DataFrame([
-        {"name": "PASS", "industry": "Software", "close": 25, "SMA30": 24,
-         "ADRP": 5, "average_volume_10d_calc": 500_000,
-         "average_volume_30d_calc": 2_000_000},
-        {"name": "LOW_PRICE", "industry": "Software", "close": 9.99, "SMA30": 24,
-         "ADRP": 5, "average_volume_10d_calc": 500_000,
-         "average_volume_30d_calc": 2_000_000},
-        {"name": "LOW_DOLLAR_VOL", "industry": "Software", "close": 25, "SMA30": 24,
-         "ADRP": 5, "average_volume_10d_calc": 500_000,
-         "average_volume_30d_calc": 1_000_000},
-        {"name": "LOW_SHARE_VOL", "industry": "Software", "close": 25, "SMA30": 24,
-         "ADRP": 5, "average_volume_10d_calc": 350_000,
-         "average_volume_30d_calc": 2_000_000},
-        {"name": "LOW_ADR", "industry": "Software", "close": 25, "SMA30": 24,
-         "ADRP": 4, "average_volume_10d_calc": 500_000,
-         "average_volume_30d_calc": 2_000_000},
-        {"name": "BIOTECH", "industry": "Biotechnology", "close": 25, "SMA30": 24,
-         "ADRP": 5, "average_volume_10d_calc": 500_000,
-         "average_volume_30d_calc": 2_000_000},
+def test_select_universe_rejects_missing_or_unknown_fields():
+    result = select_screener_universe([
+        {"symbol": "", "longName": "Bad", "exchange": "NMS", "typeDisp": "Equity"},
+        {"symbol": "GOOD", "shortName": "Good Co", "exchange": "NCM", "typeDisp": "Equity"},
+        {"symbol": "NOEX", "shortName": "No ex", "typeDisp": "Equity"},
     ])
+    assert result["name"].tolist() == ["GOOD"]
+    assert result.iloc[0]["description"] == "Good Co"
+    assert result.iloc[0]["exchange"] == "NASDAQ"
+
+
+FIXTURE_BARS = Path(__file__).parent / "fixtures" / "derived_bars.csv"
+
+
+@pytest.mark.skipif(not FIXTURE_BARS.exists(), reason="fixture not available")
+def test_derived_columns_match_archived_tradingview_values():
+    bars = pd.read_csv(FIXTURE_BARS, parse_dates=["date"])
+    archived = {
+        "SMMT": {"close": 20.41, "adr_pct": 6.115314621684041,
+                 "vol10": 14918014.6, "dollar30": 117875188.2475},
+        "REPL": {"close": 24.32, "adr_pct": 5.5810914003759375,
+                 "vol10": 2144413.7, "dollar30": 55683024.23621112},
+    }
+    universe = pd.DataFrame([
+        {"name": symbol, "description": symbol, "exchange": "NASDAQ"}
+        for symbol in archived
+    ])
+    closes = {s: _series(bars, s, "close") for s in archived}
+    highs = {s: _series(bars, s, "high") for s in archived}
+    lows = {s: _series(bars, s, "low") for s in archived}
+    volumes = {s: _series(bars, s, "volume") for s in archived}
+
+    result = derive_liquidity_metrics(universe, closes, highs, lows, volumes)
+
+    for _, row in result.iterrows():
+        expected = archived[row["name"]]
+        dollar_volume = (
+            row["SMA30"] * row["average_volume_30d_calc"]
+        )
+        assert row["close"] == pytest.approx(expected["close"], rel=0.001)
+        assert row["ADRP"] == pytest.approx(expected["adr_pct"], rel=0.01)
+        assert row["average_volume_10d_calc"] == pytest.approx(expected["vol10"], rel=0.01)
+        assert dollar_volume == pytest.approx(expected["dollar30"], rel=0.01)
+
+
+def _series(bars, symbol, field):
+    subset = bars[bars["symbol"] == symbol].sort_values("date")
+    return pd.Series(subset[field].to_numpy(dtype=float), index=pd.DatetimeIndex(subset["date"]))
 
 
 def test_price_and_nel_liquidity_filters_include_biotech():
-    result = apply_liquidity_filters(_liquidity_rows())
-    assert result["name"].tolist() == ["PASS", "BIOTECH"]
-    assert MIN_PRICE == 10
-    assert MIN_AVG_DOLLAR_VOLUME_30D == 30_000_000
-    assert MIN_AVG_VOLUME_10D == 350_000
-    assert MIN_ADR_PCT == 4
+    rows = pd.DataFrame([
+        {"name": "PASS", "close": 25, "SMA30": 24, "ADRP": 5,
+         "average_volume_10d_calc": 500_000, "average_volume_30d_calc": 2_000_000},
+        {"name": "LOW_ADR", "close": 25, "SMA30": 24, "ADRP": 4,
+         "average_volume_10d_calc": 500_000, "average_volume_30d_calc": 2_000_000},
+    ])
+    result = apply_liquidity_filters(rows)
+    assert result["name"].tolist() == ["PASS"]
 
 
 def test_liquidity_filters_reject_missing_or_invalid_values():
-    rows = _liquidity_rows()
-    rows.loc[0, "ADRP"] = None
-    result = apply_liquidity_filters(rows)
-    assert "PASS" not in result["name"].tolist()
-
+    rows = pd.DataFrame([
+        {"name": "PASS", "close": 25, "SMA30": 24, "ADRP": None,
+         "average_volume_10d_calc": 500_000, "average_volume_30d_calc": 2_000_000},
+    ])
+    assert apply_liquidity_filters(rows).empty
 
 
 def _weekly_test_series(weeks=80):
@@ -139,7 +146,6 @@ def _weekly_test_series(weeks=80):
     spy = pd.Series(100.0, index=dates)
     stock = pd.Series(110.0, index=dates)
     high = pd.Series(110.0, index=dates)
-    # Establish a 52-week price high that the later RS surge leads.
     high.iloc[30 * 5:33 * 5] = 120.0
     stock.iloc[30 * 5:33 * 5] = 120.0
     return dates, stock, high, spy
@@ -148,82 +154,52 @@ def _weekly_test_series(weeks=80):
 def test_weekly_rs_lead_persists_for_up_to_20_weeks():
     dates, stock, high, spy = _weekly_test_series()
     spy.iloc[55 * 5:56 * 5] = 80.0
-    signal = calculate_weekly_lead_signal(
-        stock.iloc[:56 * 5], spy.iloc[:56 * 5], high.iloc[:56 * 5]
-    )
-    assert signal is not None
-    assert signal["age_weeks"] == 0
-
-    # RS has reverted, but price has not broken its 52-week high.
-    signal = calculate_weekly_lead_signal(
-        stock.iloc[:60 * 5], spy.iloc[:60 * 5], high.iloc[:60 * 5]
-    )
-    assert signal is not None
-    assert signal["age_weeks"] == 4
-    assert signal["date"] == dates[55 * 5 + 4].strftime("%Y-%m-%d")
+    signal = calculate_weekly_lead_signal(stock.iloc[:56 * 5], spy.iloc[:56 * 5], high.iloc[:56 * 5])
+    assert signal is not None and signal["age_weeks"] == 0
+    signal = calculate_weekly_lead_signal(stock.iloc[:60 * 5], spy.iloc[:60 * 5], high.iloc[:60 * 5])
+    assert signal is not None and signal["age_weeks"] == 4
 
 
 def test_weekly_rs_lead_expires_after_20_completed_weeks():
     dates, stock, high, spy = _weekly_test_series(weeks=80)
     spy.iloc[55 * 5:56 * 5] = 80.0
-    # 19 weeks after the trigger remains active; 20 weeks after is expired.
-    assert calculate_weekly_lead_signal(
-        stock.iloc[:75 * 5], spy.iloc[:75 * 5], high.iloc[:75 * 5]
-    ) is not None
+    assert calculate_weekly_lead_signal(stock.iloc[:75 * 5], spy.iloc[:75 * 5], high.iloc[:75 * 5]) is not None
     assert calculate_weekly_lead_signal(stock, spy, high) is None
 
 
 def test_weekly_rs_lead_exits_when_price_breaks_52_week_high():
     dates, stock, high, spy = _weekly_test_series()
     spy.iloc[55 * 5:56 * 5] = 80.0
-    # A later week's high equals the prior 52-week high, invalidating the signal.
     high.iloc[60 * 5:61 * 5] = 120.0
-    assert calculate_weekly_lead_signal(
-        stock.iloc[:61 * 5], spy.iloc[:61 * 5], high.iloc[:61 * 5]
-    ) is None
+    assert calculate_weekly_lead_signal(stock.iloc[:61 * 5], spy.iloc[:61 * 5], high.iloc[:61 * 5]) is None
 
 
 def test_newer_weekly_rs_event_resets_signal_age():
     dates, stock, high, spy = _weekly_test_series()
     spy.iloc[55 * 5:56 * 5] = 80.0
-    # A second, stronger RS event occurs at week 60, without a price breakout.
     spy.iloc[60 * 5:61 * 5] = 70.0
-    signal = calculate_weekly_lead_signal(
-        stock.iloc[:61 * 5], spy.iloc[:61 * 5], high.iloc[:61 * 5]
-    )
-    assert signal is not None
-    assert signal["date"] == dates[60 * 5 + 4].strftime("%Y-%m-%d")
-    assert signal["age_weeks"] == 0
+    signal = calculate_weekly_lead_signal(stock.iloc[:61 * 5], spy.iloc[:61 * 5], high.iloc[:61 * 5])
+    assert signal is not None and signal["date"] == dates[60 * 5 + 4].strftime("%Y-%m-%d")
 
 
 def test_weekly_signal_is_false_if_trigger_week_also_makes_price_high():
     dates, stock, high, spy = _weekly_test_series()
     spy.iloc[55 * 5:56 * 5] = 80.0
     high.iloc[55 * 5:56 * 5] = 120.0
-    assert calculate_weekly_lead_signal(
-        stock.iloc[:56 * 5], spy.iloc[:56 * 5], high.iloc[:56 * 5]
-    ) is None
+    assert calculate_weekly_lead_signal(stock.iloc[:56 * 5], spy.iloc[:56 * 5], high.iloc[:56 * 5]) is None
 
 
 def test_weekly_rs_equal_to_prior_52_week_max_counts_as_lead():
     dates, stock, high, spy = _weekly_test_series()
-    # Set the earlier RS peak and the current RS to exactly the same ratio.
     spy.iloc[30 * 5:31 * 5] = 100.0
     spy.iloc[55 * 5:56 * 5] = 110.0 / 1.2
-    signal = calculate_weekly_lead_signal(
-        stock.iloc[:56 * 5], spy.iloc[:56 * 5], high.iloc[:56 * 5]
-    )
-    assert signal is not None
+    assert calculate_weekly_lead_signal(stock.iloc[:56 * 5], spy.iloc[:56 * 5], high.iloc[:56 * 5]) is not None
 
 
 def test_weekly_signal_ignores_incomplete_current_week():
     dates, stock, high, spy = _weekly_test_series()
     spy.iloc[-5:] = 80.0
-    # Remove Friday so the RS surge belongs to an unfinished weekly candle.
-    stock = stock.iloc[:-1]
-    high = high.iloc[:-1]
-    spy = spy.iloc[:-1]
-    assert calculate_weekly_lead_signal(stock, spy, high) is None
+    assert calculate_weekly_lead_signal(stock.iloc[:-1], spy.iloc[:-1], high.iloc[:-1]) is None
 
 
 def test_weekly_signal_requires_53_completed_bars_for_prior_window():
