@@ -113,6 +113,10 @@ def select_screener_universe(quotes: list[dict]) -> pd.DataFrame:
         symbol = str(quote.get("symbol", "")).upper().strip()
         if not is_equity_symbol(symbol):
             continue
+        # Yahoo labels preferreds as "Equity"; their -P[A-Z] suffix must be
+        # excluded while class shares such as BRK-B and BF-B stay eligible.
+        if re.search(r"-P[A-Z]$", symbol):
+            continue
         description = str(quote.get("longName") or quote.get("shortName") or "").strip()
         rows.append({"name": symbol, "description": description, "exchange": exchange})
     if not rows:
@@ -420,8 +424,8 @@ def fetch_spy_history() -> pd.Series:
     spy = _extract_close(data, "SPY")
     if len(spy) < MIN_HISTORY:
         raise RuntimeError(f"SPY history incomplete: {len(spy)} bars, expected at least {MIN_HISTORY}.")
-    # Scheduled scans run at 00:40 UTC. If manually run before 22:00 UTC,
-    # discard today's potentially incomplete daily candle.
+    # Primary scan runs at 22:17 UTC, after the US cash close. If manually
+    # run before 22:00 UTC, discard today's potentially incomplete daily candle.
     now = datetime.now(timezone.utc)
     cutoff = pd.Timestamp(now.date() if now.hour >= 22 else (now.date() - pd.Timedelta(days=1)))
     spy = spy.loc[spy.index <= cutoff]

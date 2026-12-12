@@ -64,6 +64,7 @@ def test_common_and_adr_universe_are_selected_from_yahoo_quotes():
         {"symbol": "SPY", "longName": "SPDR", "exchange": "PCX", "typeDisp": "ETF"},
         {"symbol": "PNKCO", "longName": "Pink", "exchange": "PNK", "typeDisp": "Equity"},
         {"symbol": "AMEXCO", "longName": "Amex", "exchange": "ASE", "typeDisp": "Equity"},
+        {"symbol": "JPM-PC", "longName": "Preferred", "exchange": "NYQ", "typeDisp": "Equity"},
     ]
     result = select_screener_universe(quotes)
     assert result["name"].tolist() == ["AAPL", "BRK-B", "AMEXCO"]
