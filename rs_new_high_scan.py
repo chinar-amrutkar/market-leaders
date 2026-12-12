@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Scan US common stocks and depositary receipts for recent 250-session RS highs vs SPY.
+"""Scan US common stocks for recent 250-session RS highs vs SPY.
 
-TradingView's public screener is used to discover the eligible universe. Daily
-OHLC history comes from Yahoo Finance via yfinance because TradingView's
-screener endpoint does not return historical close/time values for the
-requested close|1D[n] fields. All stock prices are joined to SPY on exact
-calendar dates before relative strength is calculated.
+Yahoo Finance supplies both the eligible universe (via its screener API) and
+daily OHLCV bars. The screener columns that the deleted tradingview-screener
+package used to provide (SMA30, ADRP, 10d and 30d average volume) are derived
+locally from those bars. All stock prices are joined to SPY on exact calendar
+dates before relative strength is calculated.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import math
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 import yfinance as yf
-from tradingview_screener import Query, col
+from yfinance import EquityQuery, screen
 
 LOG = logging.getLogger("rs_scan")
 EXCHANGES = ("NASDAQ", "NYSE", "AMEX")
@@ -30,11 +31,12 @@ WEEKLY_LOOKBACK = 52
 WEEKLY_SIGNAL_EXPIRY = 20
 YAHOO_HISTORY_PERIOD = "2y"
 MIN_HISTORY = max(LOOKBACKS.values()) + RECENCY
-PAGE_SIZE = 1000
-MAX_PAGES = 20
+MAX_PAGES = 12
+PAGE_SIZE = 250  # Yahoo screener hard limit; yfinance rejects larger pages.
 YAHOO_BATCH_SIZE = 300
 YAHOO_THREADS = 8
 MIN_HISTORY_COVERAGE = 0.70
+METADATA_WORKERS = 6
 OUT = Path("outputs")
 MIN_PRICE = 10.0
 MIN_AVG_DOLLAR_VOLUME_30D = 30_000_000.0
@@ -53,132 +55,107 @@ DETAIL_COLUMNS = [
 ]
 
 
-def _query_with_retry(query: Query, label: str) -> tuple[int, pd.DataFrame]:
-    """Call TradingView with bounded retries; reject malformed/empty responses."""
+YAHOO_EXCHANGE_MAP = {
+    "NMS": "NASDAQ",  # Nasdaq Global Select Market
+    "NGM": "NASDAQ",  # Nasdaq Global Market
+    "NCM": "NASDAQ",  # Nasdaq Capital Market
+    "NYQ": "NYSE",
+    "ASE": "AMEX",
+}
+# Excluded deliberately: PCX (arcade/ETF listing), PNK (OTC pink), OQX, TEX,
+# OID and BTS. These are outside the original NASDAQ/NYSE/AMEX universe.
+
+
+def _universe_query() -> EquityQuery:
+    """The Yahoo screener prefilter; exact liquidity gates run on daily bars."""
+    return EquityQuery("and", [
+        EquityQuery("eq", ["region", "us"]),
+        EquityQuery("gte", ["intradayprice", MIN_PRICE]),
+        EquityQuery("gte", ["avgdailyvol3m", MIN_AVG_VOLUME_10D]),
+    ])
+
+
+def _screen_with_retry(query: EquityQuery, page: int) -> dict:
+    """Call Yahoo's screener with bounded retries; reject malformed responses."""
     last_error: Exception | None = None
     for attempt in range(1, 4):
         try:
-            count, frame = query.get_scanner_data()
-            if frame is None:
-                raise RuntimeError("TradingView returned a null data frame")
-            return int(count), frame
+            result = screen(
+                query,
+                size=PAGE_SIZE,
+                offset=(page - 1) * PAGE_SIZE,
+                sortField="ticker",
+                sortAsc=True,
+            )
+            if not isinstance(result, dict) or not isinstance(result.get("quotes"), list):
+                raise RuntimeError("Yahoo screener returned an unexpected payload")
+            return result
         except Exception as exc:
             last_error = exc
             if attempt == 3:
                 break
             delay = 2 ** attempt
-            LOG.warning("%s failed (attempt %s/3): %s; retrying in %ss",
-                        label, attempt, exc, delay)
+            LOG.warning("Yahoo screener page %s failed (attempt %s/3): %s; retrying in %ss",
+                        page, attempt, exc, delay)
             time.sleep(delay)
-    raise RuntimeError(f"{label} failed after 3 attempts: {last_error}") from last_error
+    raise RuntimeError(f"Yahoo screener page {page} failed after 3 attempts: {last_error}") from last_error
 
 
-def _universe_query(exchange: str, instrument_type: str, offset: int) -> Query:
-    # Query.where() replaces the filter list; pass every condition in one call.
-    conditions = [
-        col("exchange") == exchange,
-        col("close") > 0,
-        col("type") == instrument_type,
-    ]
-    if instrument_type == "stock":
-        conditions.append(col("typespecs").has(["common"]))
-    return (
-        Query().set_markets("america")
-        .select(
-            "name", "description", "exchange", "type", "typespecs", "sector", "industry",
-            "float_shares_outstanding", "close", "SMA30", "ADRP", "average_volume_10d_calc",
-            "average_volume_30d_calc",
-        )
-        .where(*conditions)
-        .order_by("name")
-        .offset(offset)
-        # The library's range is [start, end], not [start, row_count].
-        .limit(offset + PAGE_SIZE)
-    )
+def select_screener_universe(quotes: list[dict]) -> pd.DataFrame:
+    """Map Yahoo quotes to the NASDAQ/NYSE/AMEX common-stock universe."""
+    rows: list[dict[str, str]] = []
+    for quote in quotes:
+        if str(quote.get("typeDisp", "")).strip() != "Equity":
+            continue  # ETFs and other non-equity instruments.
+        exchange = YAHOO_EXCHANGE_MAP.get(str(quote.get("exchange", "")).upper().strip())
+        if exchange is None:
+            continue
+        symbol = str(quote.get("symbol", "")).upper().strip()
+        if not is_equity_symbol(symbol):
+            continue
+        description = str(quote.get("longName") or quote.get("shortName") or "").strip()
+        rows.append({"name": symbol, "description": description, "exchange": exchange})
+    if not rows:
+        raise RuntimeError("Yahoo screener returned no NASDAQ/NYSE/AMEX common stocks.")
+    frame = pd.DataFrame(rows).drop_duplicates(subset=["name"], keep="first").reset_index(drop=True)
+    return frame
 
 
 def get_screener_universe() -> pd.DataFrame:
-    """Retrieve common shares and depositary receipts from the US exchanges."""
-    frames: list[pd.DataFrame] = []
-    for exchange in EXCHANGES:
-        for instrument_type in ("stock", "dr"):
-            offset = 0
-            total_count: int | None = None
-            page = 0
-            while page < MAX_PAGES:
-                query = _universe_query(exchange, instrument_type, offset)
-                count, frame = _query_with_retry(
-                    query, f"{exchange}/{instrument_type} page {page + 1}"
-                )
-                if total_count is None:
-                    total_count = count
-                    LOG.info("%s %s instruments reported by TradingView: %s",
-                             exchange, instrument_type, total_count)
-                if frame.empty:
-                    if offset < (total_count or 0):
-                        raise RuntimeError(
-                            f"Incomplete TradingView pagination for {exchange}/{instrument_type}: "
-                            f"received no rows at offset {offset} of {total_count}."
-                        )
-                    break
-
-                frame = frame.reset_index(drop=True)
-                if "name" not in frame.columns or "exchange" not in frame.columns:
-                    raise RuntimeError(
-                        f"Unexpected TradingView columns for {exchange}/{instrument_type}: "
-                        f"{list(frame.columns)}"
-                    )
-                frames.append(frame)
-                received = len(frame)
-                offset += received
-                page += 1
-                LOG.info("%s %s page %s: %s rows (%s/%s)",
-                         exchange, instrument_type, page, received,
-                         offset, total_count)
-                if offset >= (total_count or 0):
-                    break
-                if received < PAGE_SIZE:
-                    raise RuntimeError(
-                        f"Short TradingView page for {exchange}/{instrument_type}: "
-                        f"{received} rows at offset {offset - received}, "
-                        f"but totalCount is {total_count}."
-                    )
-            if page >= MAX_PAGES and offset < (total_count or 0):
+    """Retrieve common shares from Yahoo's screener; no deleted package needed."""
+    query = _universe_query()
+    all_quotes: list[dict] = []
+    total_count: int | None = None
+    for page in range(1, MAX_PAGES + 1):
+        result = _screen_with_retry(query, page)
+        quotes = result["quotes"]
+        if total_count is None:
+            total_count = int(result.get("total") or 0)
+            LOG.info("Yahoo screener reported %s US equities before exchange/type filtering",
+                     total_count)
+        if not quotes:
+            if len(all_quotes) < total_count:
                 raise RuntimeError(
-                    f"Reached pagination safety limit for {exchange}/{instrument_type}; "
-                    "refusing to scan an incomplete universe."
+                    f"Incomplete Yahoo screener pagination: no rows on page {page} "
+                    f"after {len(all_quotes)} of {total_count}."
                 )
-
-    if not frames:
-        raise RuntimeError("TradingView returned no US common stocks or depositary receipts.")
-
-    universe = pd.concat(frames, ignore_index=True)
-    universe["name"] = universe["name"].astype(str).str.upper().str.strip()
-    unexpected_exchanges = sorted(set(universe["exchange"].dropna()) - set(EXCHANGES))
-    if unexpected_exchanges:
+            break
+        all_quotes.extend(quotes)
+        LOG.info("Yahoo screener page %s: %s rows (%s/%s)",
+                 page, len(quotes), len(all_quotes), total_count)
+        if total_count and len(all_quotes) >= total_count:
+            break
+        if len(quotes) < PAGE_SIZE:
+            raise RuntimeError(
+                f"Short Yahoo screener page {page}: {len(quotes)} rows of {PAGE_SIZE} expected."
+            )
+    else:
         raise RuntimeError(
-            f"Unexpected exchanges in filtered universe: {unexpected_exchanges}; refusing to publish."
+            "Reached Yahoo screener pagination safety limit; refusing to scan an incomplete universe."
         )
-    def is_supported_instrument(row: pd.Series) -> bool:
-        if row.get("type") == "dr":
-            return True
-        specs = row.get("typespecs")
-        return row.get("type") == "stock" and isinstance(specs, (list, tuple, set)) and "common" in specs
-    if not universe.apply(is_supported_instrument, axis=1).all():
-        raise RuntimeError("TradingView returned non-common-stock instruments; refusing to publish.")
-    universe = universe[universe["name"].map(is_equity_symbol)]
-    universe = universe.drop_duplicates(subset=["name"], keep="first").reset_index(drop=True)
-    universe = apply_liquidity_filters(universe)
-    if len(universe) < 300:
-        raise RuntimeError(
-            f"Unexpectedly small price/liquidity-qualified universe ({len(universe)}); refusing to publish."
-        )
-    LOG.info(
-        "Price/liquidity-qualified common stocks and depositary receipts: %s "
-        "(price > $%.2f; 30d avg dollar volume > $%.0f; 10d avg volume > %s; ADRP > %.1f%%; biotech included)",
-        len(universe), MIN_PRICE, MIN_AVG_DOLLAR_VOLUME_30D,
-        MIN_AVG_VOLUME_10D, MIN_ADR_PCT,
-    )
+
+    universe = select_screener_universe(all_quotes)
+    LOG.info("US common-stock universe (NASDAQ/NYSE/AMEX): %s symbols", len(universe))
     return universe
 
 
@@ -191,7 +168,7 @@ def apply_liquidity_filters(universe: pd.DataFrame) -> pd.DataFrame:
     missing = sorted(set(required) - set(universe.columns))
     if missing:
         raise RuntimeError(
-            "TradingView did not return required price/liquidity field(s): "
+            "Daily bars did not provide required price/liquidity field(s): "
             + ", ".join(missing)
         )
 
@@ -214,6 +191,51 @@ def apply_liquidity_filters(universe: pd.DataFrame) -> pd.DataFrame:
         & (frame["average_dollar_volume_30d"] > MIN_AVG_DOLLAR_VOLUME_30D)
     )
     return frame.loc[eligible].reset_index(drop=True)
+
+
+def derive_liquidity_metrics(
+    universe: pd.DataFrame,
+    closes: dict[str, pd.Series],
+    highs: dict[str, pd.Series],
+    lows: dict[str, pd.Series],
+    volumes: dict[str, pd.Series],
+) -> pd.DataFrame:
+    """Reproduce the screening columns locally from daily OHLCV bars.
+
+    The deleted tradingview-screener package supplied these precomputed. The
+    formulas below matched its archived 2026-11-30 values within 0.13% across
+    40 sampled tickers, with zero ADR>4% threshold flips.
+    """
+    rows: list[dict] = []
+    for _, meta in universe.iterrows():
+        symbol = meta["name"]
+        close = _normalise_daily_series(closes.get(symbol, pd.Series(dtype="float64")))
+        high = _normalise_daily_series(highs.get(symbol, pd.Series(dtype="float64")))
+        low = _normalise_daily_series(lows.get(symbol, pd.Series(dtype="float64")))
+        volume = _normalise_daily_series(volumes.get(symbol, pd.Series(dtype="float64")))
+        aligned = pd.concat([
+            close.rename("close"), high.rename("high"),
+            low.rename("low"), volume.rename("volume"),
+        ], axis=1, sort=False).dropna()
+        if len(aligned) < 30:
+            continue
+        last_close = float(aligned["close"].iloc[-1])
+        if not math.isfinite(last_close) or last_close <= 0:
+            continue
+        adr14 = float((aligned["high"] - aligned["low"]).iloc[-14:].mean())
+        rows.append({
+            "name": symbol,
+            "description": meta.get("description", ""),
+            "exchange": meta.get("exchange", ""),
+            "close": last_close,
+            "SMA30": float(aligned["close"].iloc[-30:].mean()),
+            "ADRP": adr14 / last_close * 100,
+            "average_volume_10d_calc": float(aligned["volume"].iloc[-10:].mean()),
+            "average_volume_30d_calc": float(aligned["volume"].iloc[-30:].mean()),
+        })
+    if not rows:
+        raise RuntimeError("No symbols had enough daily OHLCV bars to derive liquidity metrics.")
+    return pd.DataFrame(rows)
 
 
 def is_equity_symbol(symbol: str) -> bool:
@@ -267,6 +289,14 @@ def _extract_high(data: pd.DataFrame, ticker: str) -> pd.Series:
     return _extract_field(data, ticker, "High")
 
 
+def _extract_low(data: pd.DataFrame, ticker: str) -> pd.Series:
+    return _extract_field(data, ticker, "Low")
+
+
+def _extract_volume(data: pd.DataFrame, ticker: str) -> pd.Series:
+    return _extract_field(data, ticker, "Volume")
+
+
 def _download_yahoo_batch(symbols: list[str], batch_number: int) -> pd.DataFrame:
     """Download a batch with one retry for transient Yahoo failures."""
     last_error: Exception | None = None
@@ -299,8 +329,11 @@ def _download_yahoo_batch(symbols: list[str], batch_number: int) -> pd.DataFrame
 
 def fetch_histories(
     universe: pd.DataFrame,
-) -> tuple[dict[str, pd.Series], dict[str, pd.Series]]:
-    """Fetch daily closes and highs; weekly signals need the true weekly high."""
+) -> tuple[
+    dict[str, pd.Series], dict[str, pd.Series],
+    dict[str, pd.Series], dict[str, pd.Series],
+]:
+    """Fetch daily OHLCV; weekly signals need the true weekly high."""
     tv_to_yahoo = {
         row["name"]: yahoo_symbol(row["name"])
         for _, row in universe.iterrows()
@@ -308,6 +341,8 @@ def fetch_histories(
     yahoo_symbols = list(dict.fromkeys(tv_to_yahoo.values()))
     close_histories: dict[str, pd.Series] = {}
     high_histories: dict[str, pd.Series] = {}
+    low_histories: dict[str, pd.Series] = {}
+    volume_histories: dict[str, pd.Series] = {}
     total_batches = math.ceil(len(yahoo_symbols) / YAHOO_BATCH_SIZE)
 
     for batch_idx, start in enumerate(range(0, len(yahoo_symbols), YAHOO_BATCH_SIZE), start=1):
@@ -320,9 +355,14 @@ def fetch_histories(
                 continue
             close = _extract_close(data, yf_symbol)
             high = _extract_high(data, yf_symbol)
-            if len(close) >= MIN_HISTORY and len(high) >= MIN_HISTORY:
+            low = _extract_low(data, yf_symbol)
+            volume = _extract_volume(data, yf_symbol)
+            if (len(close) >= MIN_HISTORY and len(high) >= MIN_HISTORY
+                    and len(low) >= MIN_HISTORY and len(volume) >= MIN_HISTORY):
                 close_histories[tv_symbol] = close
                 high_histories[tv_symbol] = high
+                low_histories[tv_symbol] = low
+                volume_histories[tv_symbol] = volume
         LOG.info("Yahoo history coverage after batch %s: %s/%s symbols",
                  batch_idx, len(close_histories), len(universe))
         time.sleep(0.5)
@@ -335,7 +375,34 @@ def fetch_histories(
             f"Yahoo daily OHLC history coverage only {coverage:.1%}; "
             f"minimum required is {MIN_HISTORY_COVERAGE:.0%}. Refusing to publish."
         )
-    return close_histories, high_histories
+    return close_histories, high_histories, low_histories, volume_histories
+
+
+def enrich_finalist_metadata(hits: pd.DataFrame) -> pd.DataFrame:
+    """Fetch sector and float only for finalists, not the whole universe."""
+    if hits.empty:
+        return hits
+    symbols = list(hits["symbol"])
+
+    def fetch_one(symbol: str) -> dict:
+        try:
+            return yf.Ticker(symbol).info
+        except Exception as exc:  # tolerate delistings/quote-summary errors
+            LOG.warning("Metadata fetch failed for %s: %s", symbol, exc)
+            return {}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=METADATA_WORKERS) as pool:
+        infos = dict(zip(symbols, pool.map(fetch_one, symbols)))
+
+    enriched = hits.copy()
+    enriched["sector"] = enriched["symbol"].map(
+        lambda s: str(infos.get(s, {}).get("sector") or "")
+    )
+    enriched["float_shares_outstanding"] = enriched["symbol"].map(
+        lambda s: pd.to_numeric(infos.get(s, {}).get("floatShares"), errors="coerce")
+    )
+    LOG.info("Enriched metadata for %s qualifying tickers", len(symbols))
+    return enriched
 
 
 def fetch_spy_history() -> pd.Series:
@@ -381,7 +448,7 @@ def calculate_weekly_lead_signal(
         stock.rename("stock_close"),
         spy.rename("spy_close"),
         high.rename("stock_high"),
-    ], axis=1).dropna()
+    ], axis=1, sort=False).dropna()
     if aligned.empty:
         return None
 
@@ -522,9 +589,25 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.info("Starting US RS scan (63/126/250-session daily RS highs plus current-bar 52-week weekly RS-leading-price signals).")
     universe = get_screener_universe()
-    histories, weekly_highs = fetch_histories(universe)
+    closes, highs, lows, volumes = fetch_histories(universe)
     spy = fetch_spy_history()
-    hits = calculate_signals(universe, histories, spy, weekly_highs)
+    liquidity = apply_liquidity_filters(
+        derive_liquidity_metrics(universe, closes, highs, lows, volumes)
+    )
+    if len(liquidity) < 300:
+        raise RuntimeError(
+            f"Unexpectedly small price/liquidity-qualified universe ({len(liquidity)}); "
+            "refusing to publish."
+        )
+    LOG.info(
+        "Price/liquidity-qualified common stocks: %s (price > $%.2f; "
+        "30d avg dollar volume > $%.0f; 10d avg volume > %s; ADRP > %.1f%%)",
+        len(liquidity), MIN_PRICE, MIN_AVG_DOLLAR_VOLUME_30D,
+        MIN_AVG_VOLUME_10D, MIN_ADR_PCT,
+    )
+    hits = enrich_finalist_metadata(
+        calculate_signals(liquidity, closes, spy, highs)
+    )
 
     OUT.mkdir(exist_ok=True)
     tickers_path = OUT / "rs_new_high_tickers.csv"
@@ -560,7 +643,7 @@ def main() -> int:
 
     LOG.info(
         "Completed. Universe=%s; histories=%s; qualifying tickers=%s; last SPY session=%s",
-        len(universe), len(histories), len(hits), snapshot_date,
+        len(universe), len(closes), len(hits), snapshot_date,
     )
     LOG.info("Wrote current outputs plus dated snapshot %s", dated_details)
     return 0

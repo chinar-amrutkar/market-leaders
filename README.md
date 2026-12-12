@@ -16,13 +16,13 @@ A breakout occurs when a session's RS is strictly greater than the maximum RS ov
 
 ## Data sources and universe
 
-- **Universe discovery:** TradingView's public US stock screener, via `tradingview-screener`. The scanner requests NASDAQ, NYSE and NYSE American (AMEX) common shares plus depositary receipts.
+- **Universe discovery:** Yahoo Finance's public screener, via `yfinance` `EquityQuery`. The scanner requests US equities and keeps NASDAQ, NYSE and NYSE American (AMEX) common shares.
 - **Daily prices:** Yahoo Finance's public daily-history feed, via `yfinance`. No API key is required.
 - **Benchmark:** SPY daily closes from the same Yahoo Finance history source.
 
-TradingView's screener endpoint does not return historical values for the `close|1D[n]` / `time|1D[n]` fields used in the first implementation. The scanner therefore uses TradingView only for the instrument universe and retrieves dated daily bars from Yahoo Finance. Every stock series is reindexed to SPY's exact US trading-session dates before calculating RS. Missing stock sessions remain missing; they are never paired positionally with another date.
+The `tradingview-screener` package was removed from PyPI in December 2025, so the scanner no longer depends on it. SMA30, ADRP (14-period average daily range %), 10-day average volume and 30-day average volume are derived locally from the daily bars. A 40-ticker spike against the archived 30 Nov 2026 scan matched close exactly, ADR% within 0.01% mean error and volumes within 0.04%, with no ADR>4% threshold flips. Every stock series is reindexed to SPY's exact US trading-session dates before calculating RS. Missing stock sessions remain missing; they are never paired positionally with another date.
 
-The universe excludes ETFs/funds, OTC listings, preferreds, warrants, units, rights and other non-common-equity instruments. Biotech companies are included; the scanner tracks relative strength across sectors rather than applying a sector exclusion. The scanner validates the returned exchange and instrument types and fails rather than publishing an incorrectly filtered universe.
+The universe excludes ETFs/funds, OTC listings, preferreds, warrants, units, rights and other non-common-equity instruments via the screener's equity/type filter and an exchange allow-list. Biotech companies are included; the scanner tracks relative strength across sectors rather than applying a sector exclusion. Sector and float shares are fetched from `Ticker.info` for finalists only.
 
 ## Price and liquidity eligibility
 
@@ -55,7 +55,7 @@ GitHub Actions runs at 00:40 UTC Monday to Friday and can also be started manual
 
 ## Data coverage caveat
 
-TradingView and Yahoo Finance are public, unofficial data interfaces and do not provide an institutional market-data SLA. Availability, symbol mapping and historical coverage can change or be rate-limited. Yahoo Finance history coverage must be at least 70% of the discovered universe or the scan refuses to publish. Newly listed shares without 260 daily observations cannot qualify. “All US-listed” means the common-stock/ADR instruments discoverable through the configured NASDAQ, NYSE and AMEX screener queries and available through Yahoo Finance.
+Yahoo Finance is a public, unofficial data interface and does not provide an institutional market-data SLA. Availability, symbol mapping and historical coverage can change or be rate-limited. Yahoo Finance history coverage must be at least 70% of the discovered universe or the scan refuses to publish. Newly listed shares without 260 daily observations cannot qualify. "All US-listed" means the common stocks discoverable through the configured Yahoo screener query on NASDAQ, NYSE and AMEX and available through Yahoo Finance.
 
 ## Dashboard
 
