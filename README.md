@@ -16,7 +16,7 @@ A breakout occurs when a session's RS is strictly greater than the maximum RS ov
 
 ## Data sources and universe
 
-- **Universe discovery:** Yahoo Finance's public screener, via `yfinance` `EquityQuery`. The scanner requests US equities and keeps NASDAQ, NYSE and NYSE American (AMEX) common shares.
+- **Universe discovery:** Yahoo Finance's public screener, via `yfinance` `EquityQuery`. The scanner requests US equities and keeps NASDAQ, NYSE and NYSE American (AMEX) common shares. One authenticated `YfData` session serves every page so the crumb is fetched once, and `data/universe_cache.json` holds the last healthy full snapshot (up to 30 days old) for fallback if Yahoo's crumb endpoint is rate-limited.
 - **Daily prices:** Yahoo Finance's public daily-history feed, via `yfinance`. No API key is required.
 - **Benchmark:** SPY daily closes from the same Yahoo Finance history source.
 

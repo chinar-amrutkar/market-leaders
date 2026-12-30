@@ -15,12 +15,13 @@ import logging
 import math
 import re
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 import yfinance as yf
-from yfinance import EquityQuery, screen
+from yfinance import EquityQuery
+from yfinance.data import YfData
 
 LOG = logging.getLogger("rs_scan")
 EXCHANGES = ("NASDAQ", "NYSE", "AMEX")
@@ -33,6 +34,12 @@ YAHOO_HISTORY_PERIOD = "2y"
 MIN_HISTORY = max(LOOKBACKS.values()) + RECENCY
 MAX_PAGES = 12
 PAGE_SIZE = 250  # Yahoo screener hard limit; yfinance rejects larger pages.
+SCREENER_URL = "https://query1.finance.yahoo.com/v1/finance/screener"
+SCREENER_ATTEMPTS = 4
+UNIVERSE_CACHE = Path("data/universe_cache.json")
+MAX_CACHE_AGE_DAYS = 30
+MIN_CACHED_UNIVERSE = 1500
+MIN_LIQUIDITY_UNIVERSE = 100  # Quiet markets can legitimately yield ~290 ADR>4% names.
 YAHOO_BATCH_SIZE = 300
 YAHOO_THREADS = 8
 MIN_HISTORY_COVERAGE = 0.70
@@ -75,30 +82,94 @@ def _universe_query() -> EquityQuery:
     ])
 
 
-def _screen_with_retry(query: EquityQuery, page: int) -> dict:
-    """Call Yahoo's screener with bounded retries; reject malformed responses."""
+def _create_screener_data() -> YfData:
+    """One authenticated YfData session reused across every screener page."""
+    return YfData()
+
+
+def _screen_with_retry(data: YfData, query: EquityQuery, page: int) -> dict:
+    """Call Yahoo's screener with a shared crumb and bounded retries.
+
+    yfinance's screen() helper builds a fresh YfData per call, fetching a new
+    crumb each time; nine pages in quick succession trips Yahoo's 429 crumb
+    limit. Reusing one YfData fetches the crumb once for the entire scan.
+    """
+    body = {
+        "offset": (page - 1) * PAGE_SIZE,
+        "count": 25,
+        "size": PAGE_SIZE,
+        "sortField": "ticker",
+        "sortType": "ASC",
+        "userId": "",
+        "userIdType": "guid",
+        "quoteType": "EQUITY",
+        "query": query.to_dict(),
+    }
+    params = {"corsDomain": "finance.yahoo.com", "formatted": "false", "lang": "en-US", "region": "US"}
+    payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
     last_error: Exception | None = None
-    for attempt in range(1, 4):
+    for attempt in range(1, SCREENER_ATTEMPTS + 1):
         try:
-            result = screen(
-                query,
-                size=PAGE_SIZE,
-                offset=(page - 1) * PAGE_SIZE,
-                sortField="ticker",
-                sortAsc=True,
-            )
+            response = data.post(SCREENER_URL, data=payload, params=params)
+            response.raise_for_status()
+            result = response.json()["finance"]["result"][0]
             if not isinstance(result, dict) or not isinstance(result.get("quotes"), list):
                 raise RuntimeError("Yahoo screener returned an unexpected payload")
             return result
         except Exception as exc:
             last_error = exc
-            if attempt == 3:
+            # A 401 usually means a stale/rate-limited crumb; force refresh.
+            if hasattr(data, "_crumb"):
+                data._crumb = None
+            if attempt == SCREENER_ATTEMPTS:
                 break
-            delay = 2 ** attempt
-            LOG.warning("Yahoo screener page %s failed (attempt %s/3): %s; retrying in %ss",
-                        page, attempt, exc, delay)
+            delay = 15 * attempt  # Let Yahoo's crumb rate-limit window clear.
+            LOG.warning("Yahoo screener page %s failed (attempt %s/%s): %s; retrying in %ss",
+                        page, attempt, SCREENER_ATTEMPTS, exc, delay)
             time.sleep(delay)
-    raise RuntimeError(f"Yahoo screener page {page} failed after 3 attempts: {last_error}") from last_error
+    raise RuntimeError(
+        f"Yahoo screener page {page} failed after {SCREENER_ATTEMPTS} attempts: {last_error}"
+    ) from last_error
+
+
+def _save_cached_universe(quotes: list[dict], cache_path: Path = UNIVERSE_CACHE,
+                          today: date | None = None) -> None:
+    """Persist the last healthy Yahoo screener snapshot for fallback use."""
+    today = today or datetime.now(timezone.utc).date()
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    minimal = [
+        {
+            "symbol": q.get("symbol"),
+            "longName": q.get("longName"),
+            "shortName": q.get("shortName"),
+            "exchange": q.get("exchange"),
+            "typeDisp": q.get("typeDisp"),
+        }
+        for q in quotes
+    ]
+    tmp = cache_path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps({"fetched_at": today.isoformat(), "quotes": minimal}, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    tmp.replace(cache_path)
+
+
+def _load_cached_universe(cache_path: Path = UNIVERSE_CACHE,
+                          today: date | None = None) -> pd.DataFrame:
+    """Load a fresh, full Yahoo universe snapshot; refuse stale or partial ones."""
+    today = today or datetime.now(timezone.utc).date()
+    if not cache_path.exists():
+        raise RuntimeError(f"No cached Yahoo universe at {cache_path}")
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    fetched_at = date.fromisoformat(payload["fetched_at"])
+    age_days = (today - fetched_at).days
+    if age_days > MAX_CACHE_AGE_DAYS:
+        raise RuntimeError(f"Cached Yahoo universe is stale ({age_days} days old)")
+    quotes = payload.get("quotes") or []
+    if len(quotes) < MIN_CACHED_UNIVERSE:
+        raise RuntimeError(f"Cached Yahoo universe is too small ({len(quotes)} quotes)")
+    return select_screener_universe(quotes)
 
 
 def select_screener_universe(quotes: list[dict]) -> pd.DataFrame:
@@ -125,42 +196,50 @@ def select_screener_universe(quotes: list[dict]) -> pd.DataFrame:
     return frame
 
 
-def get_screener_universe() -> pd.DataFrame:
-    """Retrieve common shares from Yahoo's screener; no deleted package needed."""
+def get_screener_universe(cache_path: Path = UNIVERSE_CACHE) -> pd.DataFrame:
+    """Retrieve common shares from Yahoo's screener, with fresh-cache fallback."""
     query = _universe_query()
-    all_quotes: list[dict] = []
-    total_count: int | None = None
-    for page in range(1, MAX_PAGES + 1):
-        result = _screen_with_retry(query, page)
-        quotes = result["quotes"]
-        if total_count is None:
-            total_count = int(result.get("total") or 0)
-            LOG.info("Yahoo screener reported %s US equities before exchange/type filtering",
-                     total_count)
-        if not quotes:
-            if len(all_quotes) < total_count:
+    try:
+        data = _create_screener_data()
+        all_quotes: list[dict] = []
+        total_count: int | None = None
+        for page in range(1, MAX_PAGES + 1):
+            result = _screen_with_retry(data, query, page)
+            quotes = result["quotes"]
+            if total_count is None:
+                total_count = int(result.get("total") or 0)
+                LOG.info("Yahoo screener reported %s US equities before exchange/type filtering",
+                         total_count)
+            if not quotes:
+                if len(all_quotes) < total_count:
+                    raise RuntimeError(
+                        f"Incomplete Yahoo screener pagination: no rows on page {page} "
+                        f"after {len(all_quotes)} of {total_count}."
+                    )
+                break
+            all_quotes.extend(quotes)
+            LOG.info("Yahoo screener page %s: %s rows (%s/%s)",
+                     page, len(quotes), len(all_quotes), total_count)
+            if total_count and len(all_quotes) >= total_count:
+                break
+            if len(quotes) < PAGE_SIZE:
                 raise RuntimeError(
-                    f"Incomplete Yahoo screener pagination: no rows on page {page} "
-                    f"after {len(all_quotes)} of {total_count}."
+                    f"Short Yahoo screener page {page}: {len(quotes)} rows of {PAGE_SIZE} expected."
                 )
-            break
-        all_quotes.extend(quotes)
-        LOG.info("Yahoo screener page %s: %s rows (%s/%s)",
-                 page, len(quotes), len(all_quotes), total_count)
-        if total_count and len(all_quotes) >= total_count:
-            break
-        if len(quotes) < PAGE_SIZE:
+        else:
             raise RuntimeError(
-                f"Short Yahoo screener page {page}: {len(quotes)} rows of {PAGE_SIZE} expected."
+                "Reached Yahoo screener pagination safety limit; refusing to scan an incomplete universe."
             )
-    else:
-        raise RuntimeError(
-            "Reached Yahoo screener pagination safety limit; refusing to scan an incomplete universe."
-        )
 
-    universe = select_screener_universe(all_quotes)
-    LOG.info("US common-stock universe (NASDAQ/NYSE/AMEX): %s symbols", len(universe))
-    return universe
+        universe = select_screener_universe(all_quotes)
+        _save_cached_universe(all_quotes, cache_path)
+        LOG.info("US common-stock universe (NASDAQ/NYSE/AMEX): %s symbols", len(universe))
+        return universe
+    except Exception as exc:
+        LOG.warning("Live Yahoo screener unavailable (%s); trying cached universe", exc)
+        universe = _load_cached_universe(cache_path)
+        LOG.warning("Using cached Yahoo universe: %s symbols", len(universe))
+        return universe
 
 
 def apply_liquidity_filters(universe: pd.DataFrame) -> pd.DataFrame:
@@ -598,7 +677,7 @@ def main() -> int:
     liquidity = apply_liquidity_filters(
         derive_liquidity_metrics(universe, closes, highs, lows, volumes)
     )
-    if len(liquidity) < 300:
+    if len(liquidity) < MIN_LIQUIDITY_UNIVERSE:
         raise RuntimeError(
             f"Unexpectedly small price/liquidity-qualified universe ({len(liquidity)}); "
             "refusing to publish."

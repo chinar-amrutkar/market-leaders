@@ -1,8 +1,10 @@
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
+import rs_new_high_scan as scan
 from rs_new_high_scan import (
     apply_liquidity_filters,
     calculate_signals,
@@ -205,3 +207,71 @@ def test_weekly_signal_ignores_incomplete_current_week():
 def test_weekly_signal_requires_53_completed_bars_for_prior_window():
     dates, stock, high, spy = _weekly_test_series(weeks=52)
     assert calculate_weekly_lead_signal(stock, spy, high) is None
+
+
+def _cache_quotes(count=1600):
+    return [
+        {
+            "symbol": f"STK{i:04d}",
+            "longName": f"Company {i}",
+            "exchange": "NMS",
+            "typeDisp": "Equity",
+        }
+        for i in range(count)
+    ]
+
+
+def test_universe_cache_loads_fresh_quotes(tmp_path):
+    cache = tmp_path / "universe_cache.json"
+    scan._save_cached_universe(_cache_quotes(1600), cache, today=date(2026, 12, 30))
+    universe = scan._load_cached_universe(cache, today=date(2026, 12, 30))
+    assert len(universe) == 1600
+    assert universe.iloc[0]["name"] == "STK0000"
+    assert universe.iloc[0]["exchange"] == "NASDAQ"
+
+
+def test_universe_cache_rejects_stale_or_tiny_snapshots(tmp_path):
+    cache = tmp_path / "universe_cache.json"
+    scan._save_cached_universe(_cache_quotes(1600), cache, today=date(2026, 12, 30))
+    with pytest.raises(RuntimeError, match="stale"):
+        scan._load_cached_universe(cache, today=date(2026, 12, 30) + timedelta(days=31))
+    scan._save_cached_universe(_cache_quotes(100), cache, today=date(2026, 12, 30))
+    with pytest.raises(RuntimeError, match="too small"):
+        scan._load_cached_universe(cache, today=date(2026, 12, 30))
+
+
+def test_screener_retry_resets_crumb_after_401(monkeypatch):
+    class FakeData:
+        def __init__(self):
+            self._crumb = "stale-crumb"
+            self.calls = 0
+
+        def post(self, url, data=None, params=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("HTTP 401: Bad crumb")
+            return type("Resp", (), {
+                "raise_for_status": lambda s: None,
+                "json": lambda s: {"finance": {"result": [{"quotes": [{"symbol": "AAA"}], "total": 1}]}},
+            })()
+
+    data = FakeData()
+    monkeypatch.setattr(scan.time, "sleep", lambda _: None)
+    result = scan._screen_with_retry(data, scan._universe_query(), 1)
+    assert data.calls == 2
+    assert data._crumb is None
+    assert result["quotes"] == [{"symbol": "AAA"}]
+
+
+def test_get_screener_universe_falls_back_to_fresh_cache(tmp_path, monkeypatch):
+    cache = tmp_path / "universe_cache.json"
+    today = date.today()
+    scan._save_cached_universe(_cache_quotes(1600), cache, today=today)
+    monkeypatch.setattr(scan, "_create_screener_data", lambda: (_ for _ in ()).throw(RuntimeError("rate limited")))
+    universe = scan.get_screener_universe(cache_path=cache)
+    assert len(universe) == 1600
+
+
+def test_liquidity_universe_floor_allows_quiet_market():
+    assert 100 <= scan.MIN_LIQUIDITY_UNIVERSE <= 290
+
