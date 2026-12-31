@@ -106,6 +106,9 @@ jobs:
         run: |
           mkdir -p site/outputs
           cp index.html site/index.html
+          cp robots.txt site/robots.txt
+          cp sitemap.xml site/sitemap.xml
+          cp og-image.png site/og-image.png
           cp outputs/rs_new_high_details.csv site/outputs/
           cp outputs/rs_new_high_tickers.csv site/outputs/
           if [ -d outputs/history ]; then cp -R outputs/history site/outputs/; fi

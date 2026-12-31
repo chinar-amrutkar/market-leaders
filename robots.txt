@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://chinar-amrutkar.github.io/market-leaders/sitemap.xml

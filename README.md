@@ -64,3 +64,7 @@ The static dashboard is published through GitHub Pages:
 `https://chinar-amrutkar.github.io/market-leaders/`
 
 The dashboard reads `outputs/rs_new_high_details.csv` and provides search, sortable columns (including sector and float shares outstanding), copy-tickers and CSV download. A date dropdown loads archived end-of-session lists. The sector distribution chart groups the latest scan's leaders by their most recent breakout date and sector across the latest 10 completed SPY sessions; dates with no qualifying breakouts show zero. Float is sourced from TradingView's screener and displayed as a compact share count (K/M/B); unavailable values are shown as an em dash. To enable Pages, go to **Settings → Pages → Build and deployment** and select **GitHub Actions** as the source.
+
+### Discoverability assets
+
+`index.html` carries the canonical URL, Open Graph and Twitter card metadata, and `WebApplication` JSON-LD. `robots.txt`, `sitemap.xml` and `og-image.png` are published alongside it, and both Pages workflows copy them into the site artifact. If the header copy or design changes, regenerate the share image with `python scripts/generate_og_image.py` (requires Pillow, a dev-only dependency not used by the scanner).
